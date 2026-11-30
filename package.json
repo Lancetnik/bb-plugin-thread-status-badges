@@ -12,7 +12,7 @@
     "server": "./server.ts",
     "app": "./app.tsx"
   },
-  "bbMarketplace": { "category": "thread-management" },
+  "bbMarketplace": { "category": "thread-management", "screenshots": ["./screenshots/statuses.png"] },
   "dependencies": { "zod": "^4.6.5" },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
