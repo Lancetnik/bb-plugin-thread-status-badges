@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8"><html lang="en"><title>Sidebar preview · Thread Status Badges</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#151515;color:#bfbfbf;font:500 14px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}aside{width:314px;padding:8px 8px 13px 5px;background:#1c1c1c;border-right:1px solid #303030}section+section{margin-top:12px}h2{display:flex;align-items:center;min-height:28px;padding:0 8px;margin:0;color:#757575;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase}.row{display:flex;align-items:center;gap:8px;height:28px;margin-top:2px;padding-left:8px;border-radius:6px}.selected{background:#404040}.main{display:flex;position:relative;flex:1;align-items:center;gap:9px;min-width:0}.main a{position:absolute;inset:0}.title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.pi{flex:none;width:15px;height:15px;color:#705cf5}
+body{width:802px;background:#141517}.guide{position:relative}.example{position:relative}.note{position:absolute;left:324px;top:0;width:461px;height:28px;display:grid;grid-template-columns:119px 1fr;align-items:center;border-bottom:1px solid #27282a;font-size:12px;line-height:1.25;color:#acadb2;font-weight:400}.note b{font-weight:560;color:#e3e3e6}.labels{position:absolute;left:329px;top:8px;display:grid;grid-template-columns:119px 1fr;align-items:center;height:28px;font-size:10px;font-weight:650;letter-spacing:.09em;text-transform:uppercase;color:#92939a}
+</style><div class="guide"><div class="labels" aria-hidden="true"><span>State</span><span>What the badge shows</span></div><aside aria-label="Example workspace"></aside></div>
+<script type="module">
+// Entirely fictional fixtures. Serve the repository root after npm run build.
+// Only the surrounding list and RPC replies are simulated; the plugin renders its own badges.
+const groups = [
+  ['Paper Museum', [
+    ['Index the postcard collection','running'], ['Choose a frame for the lithograph','waiting'],
+    ['Check the gallery floor plan','error'], ['Print the exhibition labels','idle']]],
+  ['Moon Garden', [
+    ['Wake the greenhouse sensor','waiting-host'], ['Reconnect the weather station','reconnecting'],
+    ['Prepare a new seed tray','provisioning'], ['Start the irrigation cycle','starting']]],
+  ['Clockwork Studio', [
+    ['Stop the winding rig','stopping'], ['Catalogue the brass gears','unread'],
+    ['Inspect the broken escapement','unread-error'], ['Approve the dial sketch','waiting-overnight']]],
+];
+const pi = '<svg class="pi" viewBox="100 100 600 600" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="M165 165h352v235H400v117H283v118H165z M283 283v117h117V283z M517 400h118v235H517z"/></svg>';
+const legend = {
+  running: ['Running', 'Blue spinner · elapsed time in the current turn.'],
+  waiting: ['Waiting for input', 'Amber warning · when the agent asked for input.'],
+  error: ['Error', 'Red cross · when the error was first observed.'],
+  idle: ['Idle, read', 'No badge. The thread has nothing to flag.'],
+  'waiting-overnight': ['Waiting since yesterday', 'Older timestamps show the month, day, and local time.'],
+  'waiting-host': ['Waiting for host', 'Amber warning · when the wait for the host began.'],
+  reconnecting: ['Reconnecting', 'Amber warning · when reconnection was observed.'],
+  provisioning: ['Provisioning', 'Gray clock · the environment is being prepared.'],
+  starting: ['Starting', 'Gray clock · the agent is starting up.'],
+  stopping: ['Stopping', 'Gray clock · the agent is shutting down.'],
+  unread: ['Unread success', 'Green dot · first seen unread in this session.'],
+  'unread-error': ['Unread failure', 'Red cross · first seen unread after a failed turn.'],
+};
+const states={}; let n=0;
+for(const [group,items] of groups){
+  const section=document.createElement('section'), heading=document.createElement('h2');
+  heading.textContent=group; section.append(heading); document.querySelector('aside').append(section);
+  for(const [name,state] of items){
+    const id=`demo_${++n}`,row=document.createElement('div');
+    row.className='row group/thread-row'+(n===1?' selected':'');
+    row.innerHTML=`<span class="main"><a data-sidebar-thread-id="${id}"></a>${pi}<span class="title"></span></span>`;
+    row.querySelector('.title').textContent=name;
+    if(state.startsWith('unread')){const marker=document.createElement('i');marker.setAttribute('aria-label',`Unread thread ${state==='unread'?'succeeded':'failed'}`);row.append(marker)}
+    const example=document.createElement('div');example.className='example';
+    const note=document.createElement('div');note.className='note';
+    const label=document.createElement('b');label.textContent=legend[state][0];
+    note.append(label,document.createTextNode(legend[state][1]));
+    example.append(row,note);section.append(example);
+    const kind={waiting:'attention','waiting-host':'attention',reconnecting:'attention',starting:'pending',stopping:'pending',provisioning:'pending',unread:'idle','unread-error':'idle'}[state]??state;
+    if(state==='waiting-overnight'){
+      const yesterday=new Date(); yesterday.setDate(yesterday.getDate()-1); yesterday.setHours(16,45,0,0);
+      states[id]={kind:'attention',label:'waiting',since:yesterday.getTime()};
+    } else states[id]={kind,label:state,since:Date.now()-(n+6)*60000};
+  }
+}
+window.fetch=async url=>{if(url!=='/api/v1/plugins/thread-status-badges/rpc/threadStatuses')throw Error('Not a fixture route');return Response.json({ok:true,result:{statuses:states}})};
+window.__bbPluginRuntime={pluginSdkApp:{definePluginApp:setup=>setup({contentScripts:{register:s=>s.mount({signal:new AbortController().signal})}})}};
+await import('../dist/app.js');
+</script></html>

@@ -2,7 +2,7 @@
 
 See which agents are still working and how long they have been running, without replacing bb’s built-in thread list. No account, API key, or external service is required.
 
-![Status badges on example threads: blue elapsed timer, amber waiting or reconnecting, gray transitions, red errors, green unread success, and no badge for idle read threads.](screenshots/statuses.png)
+![Example sidebar with each thread aligned to its badge explanation, including an idle thread without a badge and an overnight wait showing the date and time.](screenshots/sidebar-demo.png)
 
 - **Running:** an animated icon and elapsed time, refreshed every second.
 - **Waiting, reconnecting, starting, stopping, or failed:** a status icon and the local time the state began or was first observed. Dates before today include the month and day, for example `Nov 3, 21:37`.
