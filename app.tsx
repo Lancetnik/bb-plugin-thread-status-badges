@@ -49,6 +49,14 @@ span[data-sidebar-thread-trailing-indicator]:has([aria-label="Unread thread succ
   font-family: ui-sans-serif, system-ui, sans-serif;
 }
 .group\\/thread-row:hover .tsb-chip { display: none; }
+[data-tsb-pi-card] .bb-thread-hover-card__access:not([data-tsb-gate]) { display: none !important; }
+[data-tsb-pi-card] .bb-thread-hover-card__provider-identity { flex: 0 1 auto; }
+[data-tsb-pi-card] [data-tsb-gate] { display: inline-flex; flex: none; align-items: center; gap: 3px; white-space: nowrap; }
+[data-tsb-pi-card] [data-tsb-gate="off"] { color: #f87171; }
+[data-tsb-pi-card] [data-tsb-gate="dangerous"] { color: #fbbf24; }
+[data-tsb-pi-card] [data-tsb-gate="strict"] { color: #9ca3af; }
+[data-tsb-card-status] > .bb-thread-hover-card__times { display: none !important; }
+[data-tsb-card-status] > .tsb-chip { margin: 0 0 0 auto; }
 .tsb-chip svg { display: block; }
 .tsb-chip__time {
   font-size: 10px;
@@ -61,6 +69,10 @@ span[data-sidebar-thread-trailing-indicator]:has([aria-label="Unread thread succ
   background: color-mix(in srgb, #3b82f6 16%, transparent);
 }
 .tsb-chip--running svg { animation: tsb-spin 0.9s linear infinite; }
+.tsb-chip--waiting-on-thread {
+  color: #c4b5fd;
+  background: color-mix(in srgb, #8b5cf6 16%, transparent);
+}
 .tsb-chip--attention {
   color: #fbbf24;
   background: color-mix(in srgb, #f59e0b 18%, transparent);
@@ -99,6 +111,7 @@ type Badge = { kind: string; label: string; since?: number; nested?: boolean };
 const ICON_ATTRS =
   'width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"';
 const CHIP_ICONS: Record<string, string> = {
+  "waiting-on-thread": `<svg ${ICON_ATTRS} aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-2 2"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l2-2"/></svg>`,
   running: `<svg ${ICON_ATTRS}><path d="M21 12a9 9 0 1 1-9-9"/></svg>`,
   attention: `<svg ${ICON_ATTRS}><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
   error: `<svg ${ICON_ATTRS}><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>`,
@@ -118,6 +131,8 @@ function mount({ signal }: { signal: AbortSignal }) {
   // When a thread first appeared unread in this page session (unread state
   // is DOM-derived, so the transition can only be observed here).
   const unreadSince = new Map<string, number>();
+
+  const showsElapsed = (kind?: string) => kind === "running" || kind === "waiting-on-thread";
 
   function fmtElapsed(ms: number): string {
     const s = Math.max(0, Math.floor(ms / 1000));
@@ -177,7 +192,7 @@ function mount({ signal }: { signal: AbortSignal }) {
       ?.querySelector('[aria-label^="Unread thread"]')
       ?.getAttribute("aria-label");
     let final: Badge | null = badge;
-    if (unreadLabel) {
+    if (unreadLabel && badge?.kind !== "waiting-on-thread" && badge?.kind !== "running") {
       if (!unreadSince.has(threadId)) unreadSince.set(threadId, Date.now());
       final = unreadLabel.includes("failed")
         ? { kind: "unread-error", label: "unread", since: unreadSince.get(threadId) }
@@ -201,14 +216,14 @@ function mount({ signal }: { signal: AbortSignal }) {
       const time = document.createElement("span");
       time.className = "tsb-chip__time";
       time.textContent =
-        final.kind === "running"
+        showsElapsed(final.kind)
           ? fmtElapsed(Date.now() - Number(chip.dataset.since))
           : fmtClock(Number(chip.dataset.since));
       chip.append(time);
       chip.className = `tsb-chip tsb-chip--${final.kind}`;
     } else if (final.since && chip.dataset.since !== String(Math.round(final.since))) {
       chip.dataset.since = String(Math.round(final.since));
-      if (final.kind !== "running") {
+      if (!showsElapsed(final.kind)) {
         const time = chip.querySelector<HTMLElement>(".tsb-chip__time");
         const next = fmtClock(Number(chip.dataset.since));
         if (time?.firstChild && time.firstChild.nodeValue !== next) {
@@ -219,6 +234,59 @@ function mount({ signal }: { signal: AbortSignal }) {
     const title = final.kind === "running" ? final.label : `${final.label} since ${fmtClock(Number(chip.dataset.since))}`;
     if (chip.title !== title) chip.title = title;
     if (chip.getAttribute("aria-label") !== title) chip.setAttribute("aria-label", title);
+  }
+
+  // Hover Cards already tags its card host with the recap thread id. Mirror
+  // the resolved row (including unread priority), not the raw runtime state.
+  let knownRows = new Set<string>();
+  const gateLabels = {off:'Yolo', dangerous:'Auto', strict:'Manual'} as const;
+  type GateMode = keyof typeof gateLabels;
+  let gate: {id:string; checked:number; pending:boolean; mode?:GateMode} | undefined;
+  function syncGate(header:HTMLElement, id:string|undefined, provider:string|undefined) {
+    const pi = !!id && provider === 'pi' && !signal.aborted;
+    header.toggleAttribute('data-tsb-pi-card', pi);
+    const old = header.querySelector<HTMLElement>('[data-tsb-gate]');
+    if (!pi) { old?.remove(); return; }
+    if (!gate || gate.id!==id) gate={id,checked:0,pending:false};
+    const state=gate;
+    if (!state.pending && Date.now()-state.checked >= POLL_MS) {
+      state.pending=true;
+      void fetch('/api/v1/plugins/pi-permission-gate/rpc/get', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({threadId:id}),signal})
+        .then(async r=>{const data=r.ok ? await r.json() : null; const mode=data?.ok && data.result?.effectiveMode;
+          state.mode=(mode==='off'||mode==='strict'||mode==='dangerous') ? mode : undefined;
+        }).catch(()=>{state.mode=undefined;}).finally(()=>{state.checked=Date.now();state.pending=false;if(!signal.aborted && gate===state)syncCards();});
+    }
+    const display = state.mode ?? (state.checked ? 'unavailable' : 'loading');
+    const text = state.mode ? gateLabels[state.mode] : display === 'loading' ? '…' : 'N/A';
+    const slot=header.querySelector('.bb-thread-hover-card__provider') ?? header;
+    if (old?.dataset.tsbGate===display)return;
+    const label=old ?? document.createElement('span'); label.className='bb-thread-hover-card__access';
+    label.dataset.tsbGate=display;
+    // Same outline as the Pi Permission Gate composer control.
+    label.innerHTML='<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1 1 0 0 1 1.52 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/></svg>';
+    label.append(text); label.title='Pi Permission Gate: '+(state.mode ? text : display);
+    label.setAttribute('aria-label',label.title); if(!old)slot.append(label);
+  }
+  function syncCards() {
+    for (const header of document.querySelectorAll<HTMLElement>('.bb-thread-hover-card__header')) {
+      const host = header.parentElement as (HTMLElement & {__recapThreadId?:string; __recapSummary?:{provider?:{id?:string}}}) | null;
+      const id = host?.__recapThreadId;
+      syncGate(header,id,host?.__recapSummary?.provider?.id);
+      const known = !!id && knownRows.has(id);
+      const row = known ? chips.get(id!) : null;
+      // Idle, read rows have no chip. Keep the card's native completion icon and duration.
+      header.toggleAttribute('data-tsb-card-status', !!row?.isConnected);
+      const old = header.querySelector<HTMLElement>(':scope > .tsb-chip');
+      if (!row?.isConnected) { old?.remove(); continue; }
+      if (!old || old.dataset.kind !== row.dataset.kind || old.dataset.since !== row.dataset.since || old.title !== row.title) {
+        const copy = row.cloneNode(true) as HTMLElement;
+        if (old) old.replaceWith(copy); else header.append(copy);
+      } else {
+        const time = old.querySelector('.tsb-chip__time')?.firstChild;
+        const value = row.querySelector('.tsb-chip__time')?.textContent;
+        if (time && value && time.nodeValue !== value) time.nodeValue = value;
+      }
+    }
   }
 
   async function refresh() {
@@ -242,6 +310,8 @@ function mount({ signal }: { signal: AbortSignal }) {
       for (const id of ids) {
         applyBadge(id, envelope.result.statuses[id] ?? null);
       }
+      knownRows = new Set(Object.keys(envelope.result.statuses));
+      syncCards();
     } catch {
       // Transient (window closing, server restarting) — try again on the
       // next tick.
@@ -269,23 +339,25 @@ function mount({ signal }: { signal: AbortSignal }) {
       return true;
     });
     if (!relevant) return;
+    syncCards();
     window.clearTimeout(debounce);
     debounce = window.setTimeout(() => void refresh(), MUTATION_DEBOUNCE_MS);
   });
   observer.observe(document.body, { childList: true, subtree: true });
 
   const interval = window.setInterval(() => void refresh(), POLL_MS);
-  // Elapsed-time ticker for running chips only: rewrites just the time text
+  // Running and dependency-wait chips share one ticker; update only the text
   // node (characterData), which our childList observer ignores.
   const ticker = window.setInterval(() => {
     for (const chip of chips.values()) {
-      if (!chip.isConnected || chip.dataset.kind !== "running") continue;
+      if (!chip.isConnected || !showsElapsed(chip.dataset.kind)) continue;
       const since = Number(chip.dataset.since);
       const time = chip.querySelector<HTMLElement>(".tsb-chip__time");
       if (!time?.firstChild || !Number.isFinite(since)) continue;
       const next = fmtElapsed(Date.now() - since);
       if (time.firstChild.nodeValue !== next) time.firstChild.nodeValue = next;
     }
+    syncCards();
   }, 1000);
   void refresh();
 
@@ -296,6 +368,8 @@ function mount({ signal }: { signal: AbortSignal }) {
     window.clearTimeout(debounce);
     for (const chip of chips.values()) chip.remove();
     chips.clear();
+    knownRows.clear();
+    syncCards();
     style.remove();
   };
 }

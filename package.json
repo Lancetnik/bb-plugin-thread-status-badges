@@ -1,19 +1,39 @@
 {
   "name": "bb-plugin-thread-status-badges",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "keywords": ["bb-plugin", "sidebar", "thread-status"],
-  "engines": { "bb": ">=0.50.1", "bbPluginSdk": ">=0.6.157" },
-  "scripts": { "check": "tsc --noEmit", "build": "bb plugin build" },
+  "keywords": [
+    "bb-plugin",
+    "sidebar",
+    "thread-status"
+  ],
+  "engines": {
+    "bb": ">=0.50.1",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
   "bb": {
     "name": "Thread Status Badges",
     "description": "See how long agents have been running and which threads are waiting or failed, without replacing the bb sidebar.",
-    "branding": { "icon": "Activity" },
+    "branding": {
+      "icon": "Activity"
+    },
     "server": "./server.ts",
     "app": "./app.tsx"
   },
-  "bbMarketplace": { "category": "thread-management", "screenshots": ["./screenshots/sidebar-demo.png", "./screenshots/statuses.png"] },
-  "dependencies": { "zod": "^4.6.5" },
+  "bbMarketplace": {
+    "category": "thread-management",
+    "screenshots": [
+      "./screenshots/sidebar-demo.png",
+      "./screenshots/statuses.png"
+    ]
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
