@@ -10,7 +10,7 @@ const badgeSchema = z.object({
   kind: z.enum(["running", "attention", "error", "pending", "idle", "waiting-on-thread"]),
   label: z.string(),
   // Epoch ms of the moment the thread entered this state. For "running" this
-  // is the real turn start from the thread timeline (survives restarts);
+  // is reconstructed from persisted turn and workflow history;
   // for every other kind it is the transition observed by this server.
   since: z.number(),
   // True when the thread is a bb subagent (has a parentThreadId). Subagent
@@ -74,76 +74,51 @@ async function workflowBadge(bb: BbPluginApi, threadId: string): Promise<BadgeSt
 const CACHE_TTL_MS = 2_000;
 const LOOKUP_TIMEOUT_MS = 5_000;
 
-// Timestamps of state transitions, kept across page reloads (server-side).
-// Keyed by thread id; entries vanish when a thread returns to idle.
-const sinceMap = new Map<string, { kind: string; since: number }>();
-
-// The ROOT turn's start (the whole run), from the thread's event log. Tool
-// calls spawn sub-turns with their own turn/started events, so the timeline's
-// latest turn row would reset on every step; the root event is what we want.
-// Cast through unknown: the SDK shape may lag behind the runtime API.
-async function readTurnStart(
-  bb: BbPluginApi,
-  threadId: string,
-): Promise<number | null> {
+// Fetch only lifecycle events. BB indexes these by thread, type and sequence.
+const EVENT_PAGE_SIZE = 32;
+async function readTurnStart(bb: BbPluginApi, threadId: string) {
+  const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
+  const completed = new Set<string>();
+  let beforeSeq: string | undefined;
   try {
-    const sdk = bb.sdk as unknown as {
-      threads: {
-        timeline(args: Record<string, unknown>): Promise<{
-          timelinePage?: { olderCursor?: { anchorSeq?: number } | null };
-        }>;
-        events: {
-          wait(args: Record<string, unknown>): Promise<{
-            type?: string;
-            createdAt?: number | string;
-            data?: { parentToolCallId?: string | null };
-            scope?: { kind?: string };
-          } | null>;
-        };
-      };
-    };
-    const timeline = await sdk.threads.timeline({
-      threadId,
-      segmentLimit: "1",
-      summaryOnly: "true",
-      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-    });
-    const anchorSeq = timeline.timelinePage?.olderCursor?.anchorSeq ?? 1;
-    const started = await sdk.threads.events.wait({
-      afterSeq: String(Math.max(0, anchorSeq - 1)),
-      threadId,
-      type: "turn/started",
-      waitMs: 250,
-      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-    });
-    const isRootTurn =
-      started?.type === "turn/started" &&
-      started.data?.parentToolCallId === undefined &&
-      started.scope?.kind === "turn";
-    if (!isRootTurn) return null;
-    const at = started.createdAt;
-    if (typeof at === "number") return at;
-    return at ? Date.parse(at) || null : null;
+    for (;;) {
+      const events = await bb.sdk.threads.events.list({
+        threadId, types: ["turn/started", "turn/completed"],
+        order: "desc", limit: String(EVENT_PAGE_SIZE), beforeSeq, signal,
+      });
+      for (const event of events) {
+        if (event.scope.kind !== "turn") continue;
+        if (event.type === "turn/completed") completed.add(event.scope.turnId);
+        if (event.type === "turn/started" && event.data.parentToolCallId == null) {
+          return completed.has(event.scope.turnId) ? null : event;
+        }
+      }
+      if (events.length < EVENT_PAGE_SIZE) return null;
+      beforeSeq = String(events[events.length - 1].seq);
+    }
   } catch {
-    // Timeline/events unavailable — fall back to the locally observed
-    // transition, which keeps the counter continuous.
+    return null;
   }
-  return null;
 }
 
 export default function factory(bb: BbPluginApi) {
-  const cache = new Map<
-    string,
-    { at: number; state: { badge: ThreadBadge | null; since: number } }
-  >();
+  const cache = new Map<string, { at: number; badge: ThreadBadge | null }>();
+  const pending = new Map<string, { dirty: boolean; badge: Promise<ThreadBadge | null> }>();
+  const sinceMap = new Map<string, { kind: string; since: number }>();
+
+  function invalidate(threadId: string) {
+    cache.delete(threadId);
+    const lookup = pending.get(threadId);
+    if (lookup) lookup.dirty = true;
+  }
 
   // A workflow completion is delivered as another turn request. It continues
   // the existing job rather than starting a new elapsed-time clock.
-  const anchors = new Map<string, {stage:number; since:number}>();
+  const anchors = new Map<string, { stageKey: string; since: number }>();
   const recentlyWorking = new Map<string, {badge:BadgeState; at:number}>();
-  async function workStart(threadId:string, stage:number):Promise<number> {
+  async function workStart(threadId: string, stage: number, stageKey: string): Promise<number> {
     const cached=anchors.get(threadId);
-    if(cached?.stage===stage)return cached.since;
+    if (cached?.stageKey === stageKey) return cached.since;
     try {
       let beforeSeq:string|undefined;
       for(let page=0;page<8;page++) {
@@ -152,7 +127,8 @@ export default function factory(bb: BbPluginApi) {
           if(event.createdAt>stage)continue;
           const data=event.data as {originPluginId?:string|null};
           if(data.originPluginId==='workflows')continue;
-          anchors.set(threadId,{stage,since:event.createdAt}); return event.createdAt;
+          anchors.set(threadId, { stageKey, since: event.createdAt });
+          return event.createdAt;
         }
         if(events.length<32)break;
         beforeSeq=String(events[events.length-1].seq);
@@ -192,7 +168,7 @@ export default function factory(bb: BbPluginApi) {
             const delivery=await send(from,target,`[Tracked request from ${from}. Final result: bb thread-dependency reply ${from} ${requestId} '<result>']\n\n${message}`);
             try { await bb.storage.kv.set(key(from), {target,note:'',since,requestId}); }
             catch { throw new Error(`Request ${requestId} accepted but marker was not saved; do not resend. Use set/clear for manual tracking.`); }
-            cache.delete(from); return {exitCode:0, stdout:`Request ${requestId} ${delivery}; waiting on ${target}`};
+            invalidate(from); return {exitCode:0, stdout:`Request ${requestId} ${delivery}; waiting on ${target}`};
           });
         }
       }),
@@ -208,7 +184,7 @@ export default function factory(bb: BbPluginApi) {
             const delivery=await send(from,waiter,`[Final result from ${from}; request ${request}]\n\n${message}`);
             try { await bb.storage.kv.delete(key(waiter)); }
             catch { throw new Error('Result accepted but wait was not cleared; use clear, do not resend.'); }
-            cache.delete(waiter); return {exitCode:0,stdout:`Result ${delivery}; wait cleared`};
+            invalidate(waiter); return {exitCode:0,stdout:`Result ${delivery}; wait cleared`};
           });
         }
       }),
@@ -238,7 +214,7 @@ export default function factory(bb: BbPluginApi) {
           }
           if(previous?.requestId && previous.target!==target) throw new Error('Clear the tracked request before replacing it');
           await bb.storage.kv.set(key(waiter), {...previous,target,note,since});
-          cache.delete(waiter);
+          invalidate(waiter);
           return {exitCode:0, stdout:"Waiting on thread " + target};
           });
         }
@@ -248,7 +224,7 @@ export default function factory(bb: BbPluginApi) {
         positionals: [waiter],
         async run({positionals:{waiter}}) {
           return exclusive(waiter,async()=>{
-            await bb.storage.kv.delete(key(waiter)); cache.delete(waiter);
+            await bb.storage.kv.delete(key(waiter)); invalidate(waiter);
             return {exitCode:0,stdout:"Wait cleared"};
           });
         }
@@ -256,11 +232,21 @@ export default function factory(bb: BbPluginApi) {
     },
   }));
 
-  async function readState(
-    threadId: string,
-  ): Promise<{ badge: ThreadBadge | null; since: number }> {
-    const hit = cache.get(threadId);
-    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.state;
+  // The outer poll also reconciles states without lifecycle events, such as
+  // host connectivity, pending interactions and external workflow changes.
+  bb.events.on("thread.active", ({ thread }) => invalidate(thread.id));
+  bb.events.on("thread.idle", ({ thread }) => invalidate(thread.id));
+  bb.events.on("thread.failed", ({ thread }) => invalidate(thread.id));
+  bb.events.on("thread.archived", ({ thread }) => invalidate(thread.id));
+  bb.events.on("thread.unarchived", ({ thread }) => invalidate(thread.id));
+  bb.events.on("thread.deleted", ({ thread }) => {
+    invalidate(thread.id);
+    anchors.delete(thread.id);
+    recentlyWorking.delete(thread.id);
+    sinceMap.delete(thread.id);
+  });
+
+  async function readBadge(threadId: string): Promise<ThreadBadge | null> {
     const now = Date.now();
     let badge: BadgeState | null = null;
     let known = false; // false only on transient lookup errors
@@ -313,9 +299,15 @@ export default function factory(bb: BbPluginApi) {
       // refresh the grace period on idle reads or conceal actionable states.
       badge=last.badge;
     } else if(badge?.kind==='running') {
-      const stage=badge.since ?? await readTurnStart(bb,threadId) ?? now;
-      badge={...badge,since:await workStart(threadId,stage)};
-      recentlyWorking.set(threadId,{at:now,badge});
+      if (badge.since !== undefined) {
+        badge.since = await workStart(threadId, badge.since, `workflow:${badge.since}`);
+      } else {
+        const root = await readTurnStart(bb, threadId);
+        if (root) {
+          badge = { ...badge, since: await workStart(threadId, root.createdAt, root.id) };
+        }
+      }
+      recentlyWorking.set(threadId, { at: now, badge });
     } else if(badge) recentlyWorking.delete(threadId);
     let since = now;
     if (badge) {
@@ -328,12 +320,29 @@ export default function factory(bb: BbPluginApi) {
       sinceMap.delete(threadId);
     }
 
-    const state = {
-      badge: badge ? { ...badge, since } : null,
-      since,
-    };
-    cache.set(threadId, { at: now, state });
-    return state;
+    return badge ? { ...badge, since } : null;
+  }
+
+  function readState(threadId: string): Promise<ThreadBadge | null> {
+    const hit = cache.get(threadId);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return Promise.resolve(hit.badge);
+    const existing = pending.get(threadId);
+    if (existing) return existing.badge;
+
+    const badge = readBadge(threadId).then(async (result) => {
+      const lookup = pending.get(threadId);
+      pending.delete(threadId);
+      // A lifecycle change or CLI update raced the read. Share a fresh lookup
+      // with every caller that was waiting on the old snapshot.
+      if (lookup?.dirty) return readState(threadId);
+      cache.set(threadId, { at: Date.now(), badge: result });
+      return result;
+    }, (error: unknown) => {
+      pending.delete(threadId);
+      throw error;
+    });
+    pending.set(threadId, { dirty: false, badge });
+    return badge;
   }
 
   bb.rpc.register(rpcContract, {
@@ -342,7 +351,7 @@ export default function factory(bb: BbPluginApi) {
       const states = await Promise.all(unique.map((id) => readState(id)));
       const statuses: Record<string, ThreadBadge> = {};
       unique.forEach((id, i) => {
-        const { badge } = states[i];
+        const badge = states[i];
         if (badge) statuses[id] = badge;
       });
       return { statuses };

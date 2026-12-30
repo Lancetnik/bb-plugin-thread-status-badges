@@ -179,13 +179,8 @@ function mount({ signal }: { signal: AbortSignal }) {
     return chip;
   }
 
-  function applyBadge(threadId: string, badge: Badge | null) {
-    const trigger = document.querySelector(
-      `${THREAD_TRIGGER_SELECTOR}[data-sidebar-thread-id="${threadId}"]`,
-    );
-    if (!trigger) return;
+  function applyBadge(trigger: Element, threadId: string, badge: Badge | null) {
     const container = trigger.parentElement?.parentElement;
-    const chip = ensureChip(trigger, threadId);
     // Unread beats the runtime status: bb's native unread dot is hidden by
     // our CSS, so read its aria-label right here in the row.
     const unreadLabel = container
@@ -201,10 +196,11 @@ function mount({ signal }: { signal: AbortSignal }) {
       unreadSince.delete(threadId);
     }
     if (!final || final.kind === "idle") {
-      chip.remove();
+      chips.get(threadId)?.remove();
       chips.delete(threadId);
       return;
     }
+    const chip = ensureChip(trigger, threadId);
     // Touch the DOM only when the kind actually changed: rewriting innerHTML
     // on every refresh would restart the running loader's animation and feed
     // our own MutationObserver (churn loop). The time span is updated by the
@@ -238,7 +234,7 @@ function mount({ signal }: { signal: AbortSignal }) {
 
   // Hover Cards already tags its card host with the recap thread id. Mirror
   // the resolved row (including unread priority), not the raw runtime state.
-  let knownRows = new Set<string>();
+  const statuses = new Map<string, Badge>();
   const gateLabels = {off:'Yolo', dangerous:'Auto', strict:'Manual'} as const;
   type GateMode = keyof typeof gateLabels;
   let gate: {id:string; checked:number; pending:boolean; mode?:GateMode} | undefined;
@@ -272,8 +268,7 @@ function mount({ signal }: { signal: AbortSignal }) {
       const host = header.parentElement as (HTMLElement & {__recapThreadId?:string; __recapSummary?:{provider?:{id?:string}}}) | null;
       const id = host?.__recapThreadId;
       syncGate(header,id,host?.__recapSummary?.provider?.id);
-      const known = !!id && knownRows.has(id);
-      const row = known ? chips.get(id!) : null;
+      const row = id && statuses.has(id) ? chips.get(id) : null;
       // Idle, read rows have no chip. Keep the card's native completion icon and duration.
       header.toggleAttribute('data-tsb-card-status', !!row?.isConnected);
       const old = header.querySelector<HTMLElement>(':scope > .tsb-chip');
@@ -289,63 +284,94 @@ function mount({ signal }: { signal: AbortSignal }) {
     }
   }
 
-  async function refresh() {
-    const ids = new Set<string>();
+  const rows = new Map<string, Element>();
+  let requested = new Set<string>();
+  let refreshing = false;
+
+  function collectRows() {
+    rows.clear();
     for (const trigger of document.querySelectorAll(THREAD_TRIGGER_SELECTOR)) {
       const id = trigger.getAttribute("data-sidebar-thread-id");
-      if (id) ids.add(id);
+      if (id && !rows.has(id)) rows.set(id, trigger);
     }
-    if (ids.size === 0 || ids.size > 200) return;
+    for (const id of requested) {
+      if (rows.has(id)) continue;
+      requested.delete(id);
+      statuses.delete(id);
+      unreadSince.delete(id);
+      chips.get(id)?.remove();
+      chips.delete(id);
+    }
+  }
+
+  function paintRows() {
+    for (const [id, trigger] of rows) applyBadge(trigger, id, statuses.get(id) ?? null);
+    syncCards();
+  }
+
+  async function refresh(poll = false) {
+    if (signal.aborted) return;
+    collectRows();
+    if (!poll) paintRows();
+    if (refreshing || rows.size === 0 || rows.size > 200) return;
+    if (!poll && [...rows.keys()].every(id => requested.has(id))) return;
+    const ids = [...rows.keys()];
+    requested = new Set(ids);
+    refreshing = true;
     try {
       const response = await fetch(RPC_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ threadIds: [...ids] }),
+        body: JSON.stringify({ threadIds: ids }),
         signal,
       });
       const envelope = (await response.json()) as
         | { ok: true; result: { statuses: Record<string, Badge> } }
         | { ok: false };
-      if (!response.ok || !envelope.ok) return;
-      for (const id of ids) {
-        applyBadge(id, envelope.result.statuses[id] ?? null);
+      if (!response.ok || !envelope.ok || signal.aborted) return;
+      collectRows();
+      statuses.clear();
+      for (const [id, badge] of Object.entries(envelope.result.statuses)) {
+        if (rows.has(id)) statuses.set(id, badge);
       }
-      knownRows = new Set(Object.keys(envelope.result.statuses));
-      syncCards();
+      paintRows();
     } catch {
-      // Transient (window closing, server restarting) — try again on the
-      // next tick.
+      // The timer retries after a transient failure.
+    } finally {
+      refreshing = false;
+      // A different row can appear while the window is awaiting this reply.
+      if (!signal.aborted && [...rows.keys()].some(id => !requested.has(id))) {
+        void refresh();
+      }
     }
+  }
+
+  const unreadSelector = '[aria-label^="Unread thread"]';
+  const sidebarChanges = `${THREAD_TRIGGER_SELECTOR}, ${unreadSelector}`;
+  const hoverHeader = ".bb-thread-hover-card__header";
+  function contains(node: Node, selector: string) {
+    return node instanceof Element &&
+      (node.matches(selector) || node.querySelector(selector) !== null);
   }
 
   let debounce = 0;
   const observer = new MutationObserver((records) => {
-    // Our own chips mutate the DOM every second (time ticker) and whenever a
-    // badge appears — none of that needs a refresh round-trip.
-    const relevant = records.some((r) => {
-      if (r.target instanceof Element && r.target.closest(".tsb-chip")) {
-        return false;
-      }
-      for (const n of r.addedNodes) {
-        if (n instanceof Element && n.classList.contains("tsb-chip")) {
-          return false;
-        }
-      }
-      for (const n of r.removedNodes) {
-        if (n instanceof Element && n.classList.contains("tsb-chip")) {
-          return false;
-        }
-      }
-      return true;
-    });
-    if (!relevant) return;
-    syncCards();
+    const changedNodes = records.flatMap(record => [...record.addedNodes, ...record.removedNodes]);
+    if (changedNodes.some(node => contains(node, hoverHeader))) syncCards();
+    const sidebarChanged = changedNodes.some(node => contains(node, sidebarChanges)) ||
+      records.some(record => record.attributeName === "data-sidebar-thread-id" ||
+        (record.attributeName === "aria-label" &&
+          (record.oldValue?.startsWith("Unread thread") || contains(record.target, unreadSelector))));
+    if (!sidebarChanged) return;
     window.clearTimeout(debounce);
     debounce = window.setTimeout(() => void refresh(), MUTATION_DEBOUNCE_MS);
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true, subtree: true, attributeOldValue: true,
+    attributeFilter: ["data-sidebar-thread-id", "aria-label"],
+  });
 
-  const interval = window.setInterval(() => void refresh(), POLL_MS);
+  const interval = window.setInterval(() => void refresh(true), POLL_MS);
   // Running and dependency-wait chips share one ticker; update only the text
   // node (characterData), which our childList observer ignores.
   const ticker = window.setInterval(() => {
@@ -359,7 +385,7 @@ function mount({ signal }: { signal: AbortSignal }) {
     }
     syncCards();
   }, 1000);
-  void refresh();
+  void refresh(true);
 
   return () => {
     observer.disconnect();
@@ -368,7 +394,8 @@ function mount({ signal }: { signal: AbortSignal }) {
     window.clearTimeout(debounce);
     for (const chip of chips.values()) chip.remove();
     chips.clear();
-    knownRows.clear();
+    statuses.clear();
+    rows.clear();
     syncCards();
     style.remove();
   };
