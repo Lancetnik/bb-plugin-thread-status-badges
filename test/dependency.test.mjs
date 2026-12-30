@@ -5,7 +5,8 @@ import factory from '../dist/server.js';
 test('ask/reply tracks only accepted messages from the matching responder', async () => {
   const kv = new Map(), sent = [];
   let cli, config, offline = true;
-  factory({agents:{configure(f){config=f;}}, cli:{register(c){cli=c;}}, rpc:{register(){}}, storage:{kv}, sdk:{threads:{async send(msg){if(offline) throw Error('offline'); sent.push(msg); return {ok:true,delivery:'queued'};}}}});
+  const start = () => factory({events:{on(){}}, agents:{configure(f){config=f;}}, cli:{register(c){cli=c;}}, rpc:{register(){}}, storage:{kv}, sdk:{threads:{async send(msg){if(offline) throw Error('offline'); sent.push(msg); return {ok:true,delivery:'queued'};}}}});
+  start();
   assert.match(config().instructions,/thread-dependency ask/);
   const run = (threadId,...args) => cli.run(args,{threadId});
   const ask = () => run('requester','ask','reviewer','Check the example');
@@ -14,6 +15,7 @@ test('ask/reply tracks only accepted messages from the matching responder', asyn
   const {requestId}=kv.get('waiting-on-thread:requester');
   assert.ok(sent[0].input[0].text.includes(requestId));
   assert.equal(sent[0].senderThreadId,'requester');
+  start(); // Simulate a reload while a tracked request is outstanding.
   await assert.rejects(ask,/outstanding/);
   const reply=(from,id)=>run(from,'reply','requester',id,'Done');
   await assert.rejects(()=>reply('other',requestId),/matching/);
